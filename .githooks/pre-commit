@@ -7,9 +7,25 @@ set -eu
 repo_root=$(git rev-parse --show-toplevel)
 cd "$repo_root"
 git_dir=$(git rev-parse --git-dir)
-if [ -e "$git_dir/MERGE_HEAD" ] || [ -e "$git_dir/rebase-merge" ] || [ -e "$git_dir/rebase-apply" ]; then
+# Replays keep the stamps of the commits they replay: merge, rebase, cherry-pick.
+if [ ! -e "$git_dir/REVERT_HEAD" ] && { [ -e "$git_dir/MERGE_HEAD" ] || [ -e "$git_dir/rebase-merge" ] ||
+   [ -e "$git_dir/rebase-apply" ] || [ -e "$git_dir/CHERRY_PICK_HEAD" ]; }; then
   exit 0
 fi
+# A revert restores the old metadata; it is an ordinary new commit and bumps from HEAD.
+reverting=false
+if [ -e "$git_dir/REVERT_HEAD" ]; then reverting=true; fi
+# An amend rewrites HEAD, so the bump is measured from HEAD's parent: amending an already
+# bumped commit keeps its version instead of bumping twice. Git does not tell hooks about
+# --amend, so read the parent git command line; FISKWISE_AMEND=1 forces it.
+amending=${FISKWISE_AMEND:-0}
+if [ "$amending" != 1 ]; then
+  case " $(ps -o args= -p "$PPID" 2>/dev/null || true) " in
+    *" --amend "*) amending=1 ;;
+  esac
+fi
+base_rev=HEAD
+if [ "$amending" = 1 ]; then base_rev=HEAD~1; fi
 if [ -f DESCRIPTION ]; then
   metadata=DESCRIPTION
   version_key=Version
@@ -31,7 +47,7 @@ read_version() {
   sed -n "s/^$version_key:[[:space:]]*//p" | sed 's/[[:space:]]*$//' | head -n 1
 }
 file_version=$(read_version < "$metadata")
-head_version=$(git show "HEAD:$metadata" 2>/dev/null | read_version || true)
+head_version=$(git show "$base_rev:$metadata" 2>/dev/null | read_version || true)
 valid_version() {
   printf '%s\n' "$1" | grep -Eq '^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$'
 }
@@ -58,8 +74,9 @@ else
     minor) new_version="$major.$((minor + 1)).0" ;;
     major) new_version="$((major + 1)).0.0" ;;
   esac
-  # Allow a pre-staged expected bump, but never silently accept another version.
-  if [ "$file_version" != "$head_version" ] && [ "$file_version" != "$new_version" ]; then
+  # Allow a pre-staged expected bump, but never silently accept another version. A revert
+  # brings back an older version, which is replaced by the bump.
+  if [ "$reverting" = false ] && [ "$file_version" != "$head_version" ] && [ "$file_version" != "$new_version" ]; then
     echo "Fiskwise: expected $new_version; minor/major changes require an explicit user request and FISKWISE_VERSION_BUMP=minor|major." >&2
     exit 1
   fi
